@@ -74,6 +74,33 @@ CS_FEATURE_BASE = [
 
 HOURS_PER_YEAR = 24.0 * 365.25
 
+TS_FORECAST_DIR: Path | None = None
+VOL_SOURCE = "trail"
+TS_FEATURE_COLS = ["ts_med", "ts_lo", "ts_hi", "ts_spread", "ts_skew", "ts_tail", "ts_spread_rel"]
+
+
+def _load_ts_features(symbol: str) -> pd.DataFrame | None:
+    if TS_FORECAST_DIR is None:
+        return None
+    path = TS_FORECAST_DIR / f"{symbol}.npz"
+    if not path.exists():
+        return None
+    z = np.load(path)
+    q = z["q"].astype(np.float64)
+    med, lo, hi = q[:, 10], q[:, 2], q[:, 18]
+    spread = (hi - lo).clip(min=1e-9)
+    out = pd.DataFrame({
+        "timestamp": pd.to_datetime(z["t"], utc=True),
+        "ts_med": med,
+        "ts_lo": lo,
+        "ts_hi": hi,
+        "ts_spread": spread,
+        "ts_skew": (hi + lo - 2.0 * med) / spread,
+        "ts_tail": (q[:, 20] - q[:, 0]) / spread,
+        "ts_spread_rel": spread / (spread.mean() + 1e-12),
+    })
+    return out
+
 
 def _build_portfolio_config(**kwargs: Any) -> PortfolioConfig:
     accepted = set(inspect.signature(PortfolioConfig).parameters)
@@ -339,10 +366,17 @@ def build_model_frame(
     for idx, symbol in enumerate(symbols):
         enriched = _add_symbol_features(frames[symbol], horizon=horizon, symbol_rank=(2.0 * idx / denom - 1.0))
         enriched = enriched[(enriched["timestamp"] >= start) & (enriched["timestamp"] <= end)]
+        if TS_FORECAST_DIR is not None:
+            tsf = _load_ts_features(symbol)
+            if tsf is None:
+                continue
+            enriched = enriched.merge(tsf, on="timestamp", how="left")
         parts.append(enriched)
     combined = pd.concat(parts, ignore_index=True)
 
     feature_cols = list(FEATURE_COLS)
+    if TS_FORECAST_DIR is not None:
+        feature_cols.extend(TS_FEATURE_COLS)
     group = combined.groupby("timestamp", sort=False)
     for col in CS_FEATURE_BASE:
         mean = group[col].transform("mean")
@@ -534,6 +568,9 @@ def build_actions_and_bars(
         if "vol_72h" in rows.columns
         else np.zeros(len(rows), dtype=np.float64)
     )
+    if VOL_SOURCE != "trail" and "ts_spread" in rows.columns:
+        ts_sig = rows["ts_spread"].astype(float).fillna(0.0).to_numpy() / 2.5631
+        recent_vol_72h = ts_sig if VOL_SOURCE == "ts" else np.sqrt(np.maximum(ts_sig, 0.0) * np.maximum(recent_vol_72h, 0.0))
     rows["_recent_ret_24h_for_regime"] = recent_ret_24h
     rows["_recent_vol_72h_for_scale"] = recent_vol_72h
     regime_cs_skew_24h = (
@@ -1353,6 +1390,8 @@ def sample_pack_configs_from_args(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sweep hourly Binance XGB portfolio packing/watchers.")
     parser.add_argument("--hourly-root", type=Path, default=Path("binance_spot_hourly"))
+    parser.add_argument("--ts-forecast-dir", type=Path, default=None)
+    parser.add_argument("--vol-source", choices=("trail", "ts", "blend"), default="trail")
     parser.add_argument("--symbols", default="")
     parser.add_argument("--min-bars", type=int, default=5000)
     parser.add_argument("--min-symbols-per-hour", type=int, default=20)
@@ -1447,6 +1486,10 @@ def main() -> int:
     parser.add_argument("--video-width", type=int, default=1920)
     parser.add_argument("--video-height", type=int, default=1080)
     args = parser.parse_args()
+    global TS_FORECAST_DIR
+    TS_FORECAST_DIR = args.ts_forecast_dir
+    global VOL_SOURCE
+    VOL_SOURCE = args.vol_source
 
     symbols = _discover_symbols(args.hourly_root, args.symbols)
     frames = _load_hourly_frames(args.hourly_root, symbols=symbols, min_bars=int(args.min_bars))
