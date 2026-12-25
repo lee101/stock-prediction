@@ -263,13 +263,10 @@ class RollingRiskMetrics:
             return float(self._annualization_override)
         if len(index) < 2:
             return DEFAULT_PERIODS_PER_YEAR
-        ordinals = index.view("int64")
-        if ordinals.size < 2:
+        diffs = index[1:] - index[:-1]
+        if len(diffs) == 0:
             return DEFAULT_PERIODS_PER_YEAR
-        diffs = np.diff(ordinals)  # Nanoseconds
-        if diffs.size == 0:
-            return DEFAULT_PERIODS_PER_YEAR
-        seconds = diffs.astype(float) / 1e9
+        seconds = diffs.total_seconds().to_numpy(dtype=float)
         seconds = seconds[np.isfinite(seconds) & (seconds > 0)]
         if seconds.size == 0:
             return DEFAULT_PERIODS_PER_YEAR
